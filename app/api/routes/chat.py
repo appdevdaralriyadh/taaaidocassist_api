@@ -11,8 +11,9 @@ classifier call:
     model to cite reliably on its own), UsedDocuments=True. When the chunks
     are only loosely related and don't answer a general question (e.g. a
     National Day newsletter for "who is the King of Saudi Arabia?"), the model
-    answers from general knowledge instead and says so with a marker line,
-    which turns the answer into a GENERAL KNOWLEDGE one (no sources). A
+    answers from general knowledge instead and says so with a marker line
+    at the end of its reply, which turns the answer into a GENERAL
+    KNOWLEDGE one (no sources). A
     question about the company itself that the documents don't cover is
     still answered "not in the documents", never guessed.
   - Above the cutoff, or an empty knowledge base -> general knowledge,
@@ -83,28 +84,40 @@ _GENERAL_SYSTEM_PROMPT_TEMPLATE = (
     "general knowledge.\n\n{now}"
 )
 
-# The marker lines the model starts a knowledge-base reply with; removed before
+# The marker line the model ends a knowledge-base reply with; removed before
 # the reply is shown or stored. [[GENERAL]] = the passages didn't answer it.
+# It comes at the END so the model labels what it actually wrote: with the
+# marker first, Qwen sometimes picked [[DOCUMENTS]] and then answered from
+# general knowledge (a KNOWLEDGE BASE label with document sources on a
+# general answer), or wrote only the marker. A marker at the start is still
+# accepted.
 _MARKER_DOCUMENTS = "[[DOCUMENTS]]"
 _MARKER_GENERAL = "[[GENERAL]]"
-_MARKER_RE = re.compile(r"^\s*\[\[(DOCUMENTS|GENERAL)\]\]\s*", re.IGNORECASE)
+_MARKER_END_RE = re.compile(r"\s*\[\[(DOCUMENTS|GENERAL)\]\]\s*$", re.IGNORECASE)
+_MARKER_START_RE = re.compile(r"^\s*\[\[(DOCUMENTS|GENERAL)\]\]\s*", re.IGNORECASE)
+# How many times a reply that was only the marker is asked again
+_EMPTY_REPLY_RETRIES = 2
 
 _KB_SYSTEM_PROMPT_TEMPLATE = (
     "You are Document AI Assist, a helpful assistant in Dar Al Riyadh's "
     "internal document processing and chat application. Below are passages "
-    "from the company's shared document knowledge base that may relate to "
-    "the user's question.\n\n"
-    "- If the passages contain the answer, answer using them.\n"
+    "from the company's shared document knowledge base, found by a search "
+    "for the user's question. They may be on a related topic without "
+    "actually answering it -- for example, history when the question is "
+    "about today.\n\n"
+    "- If the passages answer the question, answer using them.\n"
     "- If they don't, and the question is about Dar Al Riyadh itself (its "
     "policies, procedures, people, projects or other internal matters), say "
     "plainly that the documents don't cover it. Don't guess.\n"
     "- If they don't, and it's a general question (facts about the world, "
-    "dates and times, definitions, how-to), answer it from your general "
-    "knowledge.\n\n"
-    f"Start your reply with exactly one marker line: {_MARKER_DOCUMENTS} if "
-    f"your answer is based on the passages or says the documents don't "
-    f"cover it, or {_MARKER_GENERAL} if you answered from general "
-    "knowledge. The marker is removed before the user sees the reply.\n\n"
+    "countries and their relations, current affairs, dates and times, "
+    "definitions, how-to), answer it fully from your general knowledge, "
+    "without saying the documents don't cover it.\n\n"
+    "After your answer, end your reply with one last line holding only a "
+    f"marker for what the answer is based on: {_MARKER_DOCUMENTS} if it's "
+    "based on the passages or says the documents don't cover it, "
+    f"{_MARKER_GENERAL} if it's general knowledge. The marker is removed "
+    "before the user sees the reply.\n\n"
     "{now}\n\n"
     "--- CONTEXT ---\n{context}\n--- END CONTEXT ---"
 )
@@ -130,11 +143,17 @@ def _now_line() -> str:
 
 
 def _split_marker(reply: str) -> tuple[str, Optional[str]]:
-    """Removes the leading marker line; returns (reply, 'DOCUMENTS' | 'GENERAL' | None)."""
-    match = _MARKER_RE.match(reply)
-    if not match:
-        return reply, None
-    return reply[match.end():], match.group(1).upper()
+    """
+    Removes the marker line -- at the end of the reply, or at the start;
+    returns (reply, 'DOCUMENTS' | 'GENERAL' | None).
+    """
+    match = _MARKER_END_RE.search(reply)
+    if match:
+        return reply[:match.start()], match.group(1).upper()
+    match = _MARKER_START_RE.match(reply)
+    if match:
+        return reply[match.end():], match.group(1).upper()
+    return reply, None
 
 
 def _build_context_block(chunks: list[retrieval.RetrievedChunk]) -> str:
@@ -297,6 +316,20 @@ def send_message(
     reply_text = _ask_model(system_prompt, messages)
     if used_documents:
         reply_text, marker = _split_marker(reply_text)
+        # A reply that is only the marker line is asked again rather than an
+        # empty answer being saved.
+        for _ in range(_EMPTY_REPLY_RETRIES):
+            if reply_text.strip():
+                break
+            logger.warning("conversation=%s reply was only the marker %s -- asking again", conversation_id, marker)
+            reply_text, marker = _split_marker(_ask_model(system_prompt, messages))
+        if marker is None:
+            logger.info("conversation=%s reply had no marker -- kept as a documents answer", conversation_id)
+        if not reply_text.strip():
+            raise HTTPException(
+                status_code=503,
+                detail="The assistant's answer came back empty -- please try again.",
+            )
         if marker == "GENERAL":
             # The passages didn't answer it: shown and stored as a general-
             # knowledge answer, without document sources
