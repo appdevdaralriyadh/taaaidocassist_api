@@ -157,7 +157,7 @@ def _extract_chunks(filename: str, content: bytes) -> list[str]:
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail=(
                 f"No extractable text found in '{filename}', even after reading its pages "
-                "with Claude (it may be blank or contain only pictures)."
+                f"with {ocr.READER} (it may be blank or contain only pictures)."
                 if ocr.enabled() and filename.lower().endswith(".pdf")
                 else f"No extractable text found in '{filename}' "
                 "(possibly a scanned/image-only file)."

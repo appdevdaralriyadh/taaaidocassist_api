@@ -201,7 +201,7 @@ class DebugRetrievalChunk(BaseModel):
     # be misread as "higher is better" the way that field used to mean.
     distance: float
     chunk_text: str
-    # Voyage AI reranker relevance (0-1, HIGHER is better); null when the
+    # Reranker relevance (HIGHER is better); null when the
     # reranker is off (RERANK_MODEL empty) or its call failed.
     rerank_score: Optional[float] = None
 

@@ -5,12 +5,12 @@ Each message is embedded and checked against the shared knowledge base via
 app/services/retrieval.py's SQL Server VECTOR_DISTANCE search. Clearing
 MAX_COSINE_DISTANCE *is* the routing decision -- there's no separate
 classifier call:
-  - At or below the cutoff -> Claude gets the matched chunks and answers
+  - At or below the cutoff -> the chat model gets the matched chunks and answers
     from them when they contain the answer, with a deterministic "Source:
     filename" citation appended to what gets persisted (never left to the
     model to cite reliably on its own), UsedDocuments=True. When the chunks
     are only loosely related and don't answer a general question (e.g. a
-    National Day newsletter for "who is the King of Saudi Arabia?"), Claude
+    National Day newsletter for "who is the King of Saudi Arabia?"), the model
     answers from general knowledge instead and says so with a marker line,
     which turns the answer into a GENERAL KNOWLEDGE one (no sources). A
     question about the company itself that the documents don't cover is
@@ -19,7 +19,11 @@ classifier call:
     same behavior as Phase 1, UsedDocuments=False.
 
 Every prompt also carries the current date and time (APP_TIMEZONE, Saudi
-time by default), since Claude has no clock of its own.
+time by default), since the model has no clock of its own.
+
+The chat model is Qwen (QWEN_MODEL) on the company's own AI server (NVIDIA
+DGX Spark, QWEN_BASE_URL) -- questions, passages and conversations never
+leave the company network.
 
 Every message logs which path was taken and the best (lowest) distance --
 spec §3.4: "useful for debugging the classifier/threshold over time."
@@ -28,12 +32,12 @@ Note this is a DISTANCE, not the old similarity score -- lower is better.
 
 import logging
 import re
+import time
 import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from anthropic import Anthropic
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import asc, desc, func
 from sqlalchemy.orm import Session
@@ -72,7 +76,6 @@ def _make_title(first_message: str) -> str:
         return f"{text[:_TITLE_MAX_LEN]}…"
     return text or "Untitled conversation"
 
-_client = Anthropic(api_key=settings.ANTHROPIC_API_KEY)
 
 _GENERAL_SYSTEM_PROMPT_TEMPLATE = (
     "You are Document AI Assist, a helpful assistant in Dar Al Riyadh's "
@@ -80,7 +83,7 @@ _GENERAL_SYSTEM_PROMPT_TEMPLATE = (
     "general knowledge.\n\n{now}"
 )
 
-# The marker lines Claude starts a knowledge-base reply with; removed before
+# The marker lines the model starts a knowledge-base reply with; removed before
 # the reply is shown or stored. [[GENERAL]] = the passages didn't answer it.
 _MARKER_DOCUMENTS = "[[DOCUMENTS]]"
 _MARKER_GENERAL = "[[GENERAL]]"
@@ -108,7 +111,7 @@ _KB_SYSTEM_PROMPT_TEMPLATE = (
 
 
 def _now_line() -> str:
-    """'Current date and time: ...' in APP_TIMEZONE -- Claude has no clock of its own."""
+    """'Current date and time: ...' in APP_TIMEZONE -- the model has no clock of its own."""
     try:
         tz = ZoneInfo(settings.APP_TIMEZONE)
         tz_name = settings.APP_TIMEZONE
@@ -136,6 +139,71 @@ def _split_marker(reply: str) -> tuple[str, Optional[str]]:
 
 def _build_context_block(chunks: list[retrieval.RetrievedChunk]) -> str:
     return "\n\n".join(f"[Source: {c.filename}]\n{c.chunk_text}" for c in chunks)
+
+
+# ---------------------------------------------------------------------------
+# The chat model: Qwen on the Document AI Assist server
+# ---------------------------------------------------------------------------
+
+# Some Qwen setups put the model's thinking in the answer text itself
+_THINK_RE = re.compile(r"^\s*<think>.*?</think>\s*", re.IGNORECASE | re.DOTALL)
+
+
+def _ask_model(system_prompt: str, messages: list[dict]) -> str:
+    """
+    The reply text for `messages` (the conversation so far, ending with the
+    new question), from QWEN_MODEL on the Document AI Assist server (its OpenAI-style
+    /chat/completions). The same system prompt goes first as a "system"
+    message. Thinking is off unless QWEN_CHAT_THINKING=true; when on, the
+    server returns it separately (reasoning_content), and it's never shown.
+    Raises HTTPException 503 -- before anything is saved -- when the server
+    can't answer.
+    """
+    from app.services import qwen_server
+
+    model = (settings.QWEN_MODEL or "").strip()
+    if not model:
+        raise HTTPException(
+            status_code=503,
+            detail="The assistant can't answer right now -- QWEN_MODEL is empty in .env.",
+        )
+    body = {
+        "model": model,
+        "max_tokens": settings.QWEN_CHAT_MAX_TOKENS,
+        "messages": [{"role": "system", "content": system_prompt}, *messages],
+        "chat_template_kwargs": {"enable_thinking": bool(settings.QWEN_CHAT_THINKING)},
+    }
+    started = time.perf_counter()
+    try:
+        answer = qwen_server.post("/chat/completions", body, model_setting="QWEN_MODEL")
+        choice = answer["choices"][0]
+        text = choice["message"].get("content") or ""
+    except qwen_server.QwenServerError as exc:
+        logger.warning("Qwen chat failed: %s", exc)
+        raise HTTPException(status_code=503, detail=f"The assistant can't answer right now -- {exc}")
+    except (KeyError, IndexError, TypeError, AttributeError):
+        logger.warning("Qwen chat: unexpected answer %r", str(answer)[:300])
+        raise HTTPException(
+            status_code=503,
+            detail="The assistant can't answer right now -- the Document AI Assist server sent back an unexpected answer.",
+        )
+    text = _THINK_RE.sub("", text).strip()
+    finish = choice.get("finish_reason")
+    usage = answer.get("usage") or {}
+    logger.info(
+        "Qwen chat: %s prompt / %s answer tokens, %.1f s, finish=%s (model %s)",
+        usage.get("prompt_tokens", "?"), usage.get("completion_tokens", "?"),
+        time.perf_counter() - started, finish, model,
+    )
+    if finish == "length":
+        logger.warning("Qwen chat answer was cut off at QWEN_CHAT_MAX_TOKENS=%d", settings.QWEN_CHAT_MAX_TOKENS)
+    if not text:
+        raise HTTPException(
+            status_code=503,
+            detail="The assistant's answer came back empty -- please try again"
+            + (" (it ran out of room: raise QWEN_CHAT_MAX_TOKENS in .env)." if finish == "length" else "."),
+        )
+    return text
 
 
 # Each person sees and uses only their own conversations. A conversation
@@ -184,7 +252,7 @@ def send_message(
     try:
         matches = retrieval.search(db, payload.message)
     except EmbeddingServiceError as exc:
-        # The document search itself failed (e.g. Voyage AI unreachable):
+        # The document search itself failed (e.g. the Document AI Assist server unreachable):
         # say so, rather than quietly answering from general knowledge.
         logger.warning("conversation=%s document search unavailable: %s", conversation_id, exc)
         raise HTTPException(
@@ -226,15 +294,7 @@ def send_message(
     messages = [{"role": m.Role, "content": m.Message} for m in history]
     messages.append({"role": "user", "content": payload.message})
 
-    response = _client.messages.create(
-        model=settings.ANTHROPIC_MODEL,
-        max_tokens=1024,
-        system=system_prompt,
-        messages=messages,
-    )
-    reply_text = "".join(
-        block.text for block in response.content if block.type == "text"
-    )
+    reply_text = _ask_model(system_prompt, messages)
     if used_documents:
         reply_text, marker = _split_marker(reply_text)
         if marker == "GENERAL":
@@ -274,7 +334,7 @@ def send_message(
     )
 
     # Sidebar conversation-list bookkeeping only -- doesn't touch anything
-    # above this point (retrieval, routing, the Claude call, or what gets
+    # above this point (retrieval, routing, the chat model call, or what gets
     # persisted as chat history). Get-or-create rather than branching on
     # "payload.conversation_id was None", so a conversation started before
     # DarAI_Conversations existed (see 002_add_conversations_table.sql's
@@ -464,9 +524,9 @@ def debug_retrieval(
 ):
     """
     Runs the same embed + vector-distance search used to route live chat
-    messages, without calling Claude -- for tuning MAX_COSINE_DISTANCE /
-    TOP_K_CHUNKS against your real documents without burning API calls.
-    With RERANK_MODEL set, the reranker runs too (one Voyage AI rerank call)
+    messages, without asking the chat model -- for tuning MAX_COSINE_DISTANCE /
+    TOP_K_CHUNKS against your real documents.
+    With RERANK_MODEL set, the reranker on the Document AI Assist server runs too
     and each match shows its rerank_score, in reranker order.
     """
     effective_max_distance = (

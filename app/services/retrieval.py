@@ -20,7 +20,7 @@ There's no separate classifier call.
 
 Optional reranker (RERANK_MODEL in app/config.py, off by default): SQL
 Server returns the RERANK_CANDIDATES closest chunks within the cutoff,
-Voyage AI's reranker re-orders them by how well they answer the question,
+the reranker on the Document AI Assist server re-orders them by how well they answer the question,
 and the best TOP_K_CHUNKS (scoring at least RERANK_MIN_SCORE) are returned
 in that order. If the reranker fails, the distance order is used instead.
 """
@@ -33,7 +33,7 @@ from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from app.config import settings
-# embed_query raises EmbeddingServiceError when the provider (e.g. Voyage AI)
+# embed_query raises EmbeddingServiceError when the provider (the Document AI Assist server)
 # can't be reached -- callers turn that into a clear "search unavailable" message.
 from app.services.embeddings import (
     EmbeddingServiceError,
@@ -51,7 +51,7 @@ class RetrievedChunk:
     chunk_text: str
     filename: str
     distance: float  # cosine distance, LOWER is better -- see module docstring
-    # Voyage AI reranker relevance (0-1, HIGHER is better); None when the
+    # Reranker relevance (HIGHER is better); None when the
     # reranker is off or its call failed and the distance order was used.
     rerank_score: Optional[float] = None
 

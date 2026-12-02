@@ -628,14 +628,16 @@ UNREADABLE_DETAIL = (
 
 
 UNREADABLE_DETAIL_OCR = (
-    "No text found, even after reading its pages with Claude -- it may be blank or contain "
+    "No text found, even after reading its pages with {reader} -- it may be blank or contain "
     "only pictures, so it can't be used in the chat."
 )
 
 
 def unreadable_result(entry: dict, detail: Optional[str] = None) -> FileResult:
     if detail is None:
-        detail = UNREADABLE_DETAIL_OCR if ocr.enabled() else UNREADABLE_DETAIL
+        detail = (
+            UNREADABLE_DETAIL_OCR.format(reader=ocr.READER) if ocr.enabled() else UNREADABLE_DETAIL
+        )
     return FileResult(
         entry["path"], "skipped", detail,
         external_id=entry.get("external_id"), outcome="unreadable", unreadable=True,

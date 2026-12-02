@@ -5,7 +5,7 @@ DB credentials are provided as five discrete environment variables
 (DB_DRIVER, DB_SERVER, DB_NAME, DB_USER, DB_PASSWORD) -- never a single
 pre-built connection string, and never hardcoded here.
 
-Entra ID / JWT / Anthropic settings work the same way: all environment
+Entra ID / JWT / AI server settings work the same way: all environment
 variables. The ones below default to placeholder values so the app can
 still start up -- the relevant feature simply won't work until you
 replace them in .env with real values (see the comments in .env).
@@ -49,15 +49,10 @@ class Settings(BaseSettings):
     JWT_ALGORITHM: str = "HS256"
     JWT_EXPIRY_MINUTES: int = 480  # ~8 hours, per spec §3.1
 
-    # --- Anthropic Claude API (chat generation) ---
-    ANTHROPIC_API_KEY: str = "REPLACE_WITH_ANTHROPIC_API_KEY"
-    ANTHROPIC_MODEL: str = "claude-sonnet-4-5"
-
     # --- Embeddings (Phase 2, spec §3.2/§3.3) ---
-    # Local sentence-transformers-compatible model -- no API key needed.
-    # Anthropic doesn't offer its own embeddings API (their docs point to
-    # Voyage AI as the recommended hosted option); this avoids a second
-    # vendor key entirely by running the model on this machine instead.
+    # Default: Qwen's embedding model on the Document AI Assist server (see
+    # EMBEDDING_PROVIDER below). The notes that follow are about the
+    # "local" sentence-transformers option (a model on this machine).
     #
     # History: all-MiniLM-L6-v2 (384-dim, ~90MB) -> BAAI/bge-m3 (1024-dim,
     # ~2.27GB, multilingual, hybrid dense/sparse/colbert) -> now
@@ -89,7 +84,9 @@ class Settings(BaseSettings):
     # app/services/embeddings.py, app/services/ingestion.py and
     # app/services/retrieval.py. The old 2019 database and its
     # VARBINARY(MAX) rows are untouched and no longer used by this app. ***
-    EMBEDDING_MODEL: str = "BAAI/bge-large-en-v1.5"
+    # Default: the Qwen embedding model on the Document AI Assist server (see
+    # EMBEDDING_PROVIDER below). For "local" use e.g. BAAI/bge-large-en-v1.5.
+    EMBEDDING_MODEL: str = "ai/qwen3-embedding"
 
     # This model's actual output dimension -- must match both what
     # app/services/embeddings.py asserts at runtime AND the VECTOR(n)
@@ -121,56 +118,85 @@ class Settings(BaseSettings):
     )
 
     # --- Embedding provider (app/services/embeddings.py) ---
-    # "local" = the sentence-transformers model above, on this machine.
-    # "voyage" = the Voyage AI embeddings API: set EMBEDDING_MODEL to the
-    # Voyage model (e.g. voyage-3.5) and VOYAGE_API_KEY in .env. Vectors are
-    # requested at EMBEDDING_DIMENSIONS (1024), so no database change. The
-    # query prefix above is not used with Voyage (it uses input_type
-    # "query"/"document" instead). Switching provider or model needs Clear
-    # Knowledge Base + re-adding the documents, and re-tuning
-    # MAX_COSINE_DISTANCE / VERSION_CANDIDATE_MAX_DISTANCE (use
+    # "qwen" (default) = the Qwen embedding model on the company's own AI
+    # server (NVIDIA DGX Spark, QWEN_BASE_URL below): EMBEDDING_MODEL is the
+    # model name the server lists (e.g. ai/qwen3-embedding). Nothing leaves
+    # the company network. The server returns 4096 numbers per text; the
+    # first EMBEDDING_DIMENSIONS (1024) are kept (the model is trained so
+    # that works), so no database change. Questions get
+    # QWEN_EMBEDDING_INSTRUCTION in front, document text gets nothing.
+    # "local" = a sentence-transformers model on this machine (set
+    # EMBEDDING_MODEL to it, e.g. BAAI/bge-large-en-v1.5).
+    # Switching provider or model needs Clear Knowledge Base + re-adding the
+    # documents, and re-tuning MAX_COSINE_DISTANCE /
+    # VERSION_CANDIDATE_MAX_DISTANCE (use
     # GET /api/chat/debug-retrieval?q=...&max_distance=2 to see distances).
-    EMBEDDING_PROVIDER: str = "local"
-    VOYAGE_API_KEY: str = ""
-    # Retries on rate limits / temporary errors, and the per-call timeout
-    VOYAGE_MAX_RETRIES: int = 3
-    VOYAGE_TIMEOUT_SECONDS: float = 60
+    EMBEDDING_PROVIDER: str = "qwen"
+
+    # --- Document AI Assist server (NVIDIA DGX Spark, OpenAI-style API) ---
+    # Answers chat questions (QWEN_MODEL), reads scanned pages (QWEN_MODEL)
+    # and, with EMBEDDING_PROVIDER=qwen, creates the embeddings. Nothing the
+    # app sends here leaves the company network. QWEN_MODEL is the chat
+    # model's name as the server lists it.
+    QWEN_BASE_URL: str = "http://10.1.48.57:12434/engines/v1"
+    QWEN_MODEL: str = "huggingface.co/unsloth/qwen3.8-flash-next-gguf:UD-IQ4_XS"
+    # The task description Qwen's embedding model expects in front of a
+    # question ("Instruct: <this>\nQuery:<question>"); documents get none.
+    # Changing it doesn't need re-adding documents, but re-check
+    # MAX_COSINE_DISTANCE afterwards.
+    QWEN_EMBEDDING_INSTRUCTION: str = (
+        "Given a question, retrieve passages from company documents that answer it"
+    )
+    # Tries per call when the server is busy or briefly unreachable, and the
+    # per-call timeout
+    QWEN_MAX_RETRIES: int = 2
+    QWEN_TIMEOUT_SECONDS: float = 120
+
+    # --- Chat answers (app/api/routes/chat.py): QWEN_MODEL ---
+    # QWEN_CHAT_THINKING=true lets Qwen think before answering (slower,
+    # 3-15 s instead of 1-5 s; the thinking is never shown).
+    # QWEN_CHAT_MAX_TOKENS is the room for the answer (plus its thinking).
+    QWEN_CHAT_THINKING: bool = False
+    QWEN_CHAT_MAX_TOKENS: int = 4096
 
     # --- Optional reranker (app/services/retrieval.py) ---
-    # Off while RERANK_MODEL is empty. Set it to a Voyage AI reranker
-    # (e.g. rerank-2.5 or rerank-2.5-lite; needs VOYAGE_API_KEY, works with
-    # either EMBEDDING_PROVIDER) and each chat question then: takes the
-    # RERANK_CANDIDATES closest chunks within MAX_COSINE_DISTANCE from SQL
-    # Server, has Voyage re-order them by how well they answer the question,
-    # and passes the best TOP_K_CHUNKS to Claude. Chunks scoring below
-    # RERANK_MIN_SCORE (0-1, higher = more relevant; 0 = keep all) are
-    # dropped -- if none are left the question is answered from general
-    # knowledge. If the reranker call fails, the plain distance order is
-    # used, so chat keeps working. No re-ingest needed to switch it on/off.
+    # Off while RERANK_MODEL is empty. Set it to a reranker model's name on
+    # the Document AI Assist server (its /rerank endpoint) and each chat question
+    # then: takes the RERANK_CANDIDATES closest chunks within
+    # MAX_COSINE_DISTANCE from SQL Server, has the reranker re-order them by
+    # how well they answer the question, and passes the best TOP_K_CHUNKS to
+    # the chat model. Chunks scoring below RERANK_MIN_SCORE (higher = more
+    # relevant; 0 = keep all) are dropped -- if none are left the question
+    # is answered from general knowledge. If the reranker call fails, the
+    # plain distance order is used, so chat keeps working. No re-ingest
+    # needed to switch it on/off. Not yet tried with a real reranker.
     RERANK_MODEL: str = ""
     RERANK_CANDIDATES: int = 20
     RERANK_MIN_SCORE: float = 0.0
 
-    # --- Reading scanned / image-only PDF pages with Claude (app/services/ocr.py) ---
+    # --- Reading scanned / image-only PDF pages with Qwen (app/services/ocr.py) ---
     # Off by default. With OCR_ENABLED=true, PDF pages with fewer than
-    # OCR_MIN_CHARS_PER_PAGE characters of text are sent to Claude (the
-    # ANTHROPIC_API_KEY used for chat), which types out what is on them.
-    # The page images go to Anthropic. OCR_MODEL empty = ANTHROPIC_MODEL.
-    # Files with more than OCR_MAX_PAGES such pages are not read (cost cap)
+    # OCR_MIN_CHARS_PER_PAGE characters of text are turned into images
+    # (OCR_RENDER_DPI) and read by QWEN_MODEL on the Document AI Assist server,
+    # OCR_QWEN_PARALLEL pages at the same time (about 40 s for one dense
+    # page alone, about 20 s per page with 3 at once). Chat shares the same
+    # server, so a large scan can slow chat replies while it is read.
+    # Files with more than OCR_MAX_PAGES such pages are not read (time cap)
     # and stay Skipped. Turning this on makes the next sync retry files that
     # were skipped as unreadable; uploaded files need uploading again.
     OCR_ENABLED: bool = False
-    OCR_MODEL: str = ""
     OCR_MAX_PAGES: int = 50
-    OCR_PAGES_PER_CALL: int = 10
     OCR_MIN_CHARS_PER_PAGE: int = 50
-    # true = only English text is typed out (Arabic is skipped, which also
-    # saves tokens); false = all text in its original language
-    OCR_ENGLISH_ONLY: bool = True
-    # Room for Claude's answer per call; a group that runs out is split in two
-    OCR_MAX_OUTPUT_TOKENS: int = 16000
+    # true = only English text is typed out (Arabic is skipped); false = all
+    # text in its original language (Arabic too)
+    OCR_ENGLISH_ONLY: bool = False
+    OCR_QWEN_PARALLEL: int = 3
+    OCR_RENDER_DPI: int = 150
+    # Room for one page's text (a dense Arabic page is about 1,000); also
+    # stops a model that starts repeating itself
+    OCR_MAX_OUTPUT_TOKENS: int = 4096
+    # Per page; pages read at the same time share the server, so allow more
     OCR_TIMEOUT_SECONDS: float = 300
-    OCR_MAX_RETRIES: int = 3
 
     # --- Upload limits (Phase 2, spec §7) ---
     MAX_UPLOAD_SIZE_MB: int = 25
@@ -246,18 +272,19 @@ class Settings(BaseSettings):
     # (higher = better) this setting used to gate on. LOWER is better
     # here -- do not read this the old way.
     #
-    # Tuned for Voyage AI embeddings on the real knowledge base, checked
-    # with GET /api/chat/debug-retrieval?q=...&max_distance=2:
+    # First tuned for the earlier Voyage AI embeddings on the real knowledge
+    # base, checked with GET /api/chat/debug-retrieval?q=...&max_distance=2:
     #   relevant question ("men dress code")      -> 0.44 - 0.58
     #   unrelated question ("capital of France")  -> 0.78 - 0.83
-    # 0.6 sits between the two. The old 0.35 was for the earlier local model
-    # (bge) and let nothing through with Voyage. Re-check with the same two
-    # kinds of question whenever EMBEDDING_MODEL changes. With the reranker
-    # on, RERANK_MIN_SCORE (e.g. 0.45) is a second guard against weak matches.
+    # 0.6 sits between the two. A first test of the Qwen embeddings gave a
+    # similar picture (relevant 0.30 - 0.45, unrelated about 0.77), but
+    # re-check on the real documents after re-adding them -- and with the
+    # same two kinds of question whenever EMBEDDING_MODEL changes. The old
+    # 0.35 was for the earliest local model (bge).
     MAX_COSINE_DISTANCE: float = 0.6
 
-    # Time zone for the "current date and time" given to Claude with every
-    # chat message (Claude has no clock of its own). IANA name.
+    # Time zone for the "current date and time" given to the chat model with
+    # every message (it has no clock of its own). IANA name.
     APP_TIMEZONE: str = "Asia/Riyadh"
     TOP_K_CHUNKS: int = 5
 

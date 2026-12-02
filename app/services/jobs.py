@@ -73,7 +73,7 @@ logger = logging.getLogger(__name__)
 
 ACTIVE_STATUSES = ("queued", "running", "cancel_requested")
 _EMBED_BATCH = 8  # chunks per embedding call -- also how often progress moves
-_EMBED_BATCH_API = 64  # same, with Voyage AI (EMBEDDING_PROVIDER=voyage)
+_EMBED_BATCH_API = 64  # same, with the Qwen server (EMBEDDING_PROVIDER=qwen)
 _CANCEL_CHECK_SECONDS = 2.0
 _STALE_AFTER = timedelta(seconds=90)
 _UPKEEP_SECONDS = 30
@@ -156,7 +156,7 @@ def embed_with_progress(chunks: list, report: Callable[[int, int], None]) -> lis
     `report` may raise JobCancelled to stop between batches."""
     total = len(chunks)
     report(0, total)
-    # Voyage AI: bigger batches (fewer API calls); the local model: small
+    # Qwen server: bigger batches (fewer calls); the local model: small
     # ones, so progress moves while the CPU works.
     size = _EMBED_BATCH if uses_local_model() else _EMBED_BATCH_API
     vectors: list = []
@@ -819,9 +819,9 @@ def start_due_syncs(db: Session) -> list[int]:
 
 
 def _warm_up_model() -> None:
-    """Loads the local embedding model in the background at start-up, so the first
+    """Loads the embedding model (local, or on the Qwen server) in the background at start-up, so the first
     upload or sync doesn't sit at "Creating embeddings 0 of N" while it loads.
-    With Voyage AI there is no model to load (nothing is sent)."""
+    """
     try:
         warm_up()
     except Exception:  # noqa: BLE001

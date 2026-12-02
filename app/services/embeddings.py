@@ -3,15 +3,17 @@ Creates the embeddings (vectors) for document chunks and chat questions.
 
 Two providers, chosen by EMBEDDING_PROVIDER in .env (app/config.py):
 
-  * "local" (default): a sentence-transformers model on this machine
+  * "qwen" (default): the Qwen embedding model on the company's own AI
+    server (NVIDIA DGX Spark, QWEN_BASE_URL; EMBEDDING_MODEL = the name the
+    server lists, e.g. ai/qwen3-embedding), through its OpenAI-style
+    /embeddings endpoint. Nothing leaves the company network. The server
+    returns 4096 numbers per text; the first EMBEDDING_DIMENSIONS are kept
+    (Qwen3 embeddings are trained to allow this) and scaled back to length 1.
+    Questions get "Instruct: QWEN_EMBEDDING_INSTRUCTION\\nQuery:" in front
+    (Qwen's documented format), document text gets nothing. Each call is
+    logged ("Qwen embeddings: ... tokens").
+  * "local": a sentence-transformers model on this machine
     (EMBEDDING_MODEL, e.g. BAAI/bge-large-en-v1.5) -- described below.
-  * "voyage": the Voyage AI embeddings API (EMBEDDING_MODEL = a Voyage
-    model such as voyage-3.5, VOYAGE_API_KEY). Documents are sent with
-    input_type="document" and questions with input_type="query" (Voyage's
-    replacement for the bge query prefix), always asking for
-    EMBEDDING_DIMENSIONS-sized vectors so the VECTOR(1024) columns stay as
-    they are. Document text and questions leave this server. Token usage is
-    logged per call ("Voyage AI embeddings: ... tokens").
 
 Every caller goes through embed_texts() (documents) or embed_query()
 (questions); nothing else in the app knows which provider is used. Each
@@ -38,11 +40,9 @@ JSON-array fallback SQL Server documents for non-vector-aware clients,
 and it's worth a quick empirical smoke test against your real pyodbc
 connection before trusting it under load.
 
-Runs entirely on this machine: no API key, no per-call cost, and document
+The "local" model runs entirely on this machine: no API key, and document
 text never leaves your network. The tradeoff is a one-time ~1.3GB model
-download (from Hugging Face, on first run) and CPU time per chunk that's
-slower than a hosted embeddings API -- fine at the "single-app scale"
-spec §3.3 already assumes.
+download (from Hugging Face, on first run) and CPU time per chunk.
 """
 
 import json
@@ -59,26 +59,28 @@ logger = logging.getLogger("darai.embeddings")
 
 _model = None  # local sentence-transformers model, loaded on first use
 _model_lock = threading.Lock()
-_voyage_client = None
-_voyage_lock = threading.Lock()
-
-# Voyage AI accepts up to 1,000 texts per call; smaller batches keep each
-# request well inside its per-request token limit (chunks are ~1,000
-# characters).
-_VOYAGE_MAX_TEXTS = 128
-_VOYAGE_MAX_CHARS = 200_000
 
 
 class EmbeddingServiceError(RuntimeError):
     """The embedding provider couldn't create vectors -- the message is shown to people."""
 
 
+_PROVIDERS = ("qwen", "local")
+
+
 def provider() -> str:
-    return (settings.EMBEDDING_PROVIDER or "local").strip().lower()
+    """ "qwen" or "local"; anything else (e.g. the retired "voyage") is refused, never sent anywhere."""
+    chosen = (settings.EMBEDDING_PROVIDER or "qwen").strip().lower()
+    if chosen not in _PROVIDERS:
+        raise EmbeddingServiceError(
+            f"EMBEDDING_PROVIDER={chosen} isn't supported -- set EMBEDDING_PROVIDER=qwen "
+            "(the Document AI Assist server) in .env, or remove the line."
+        )
+    return chosen
 
 
 def uses_local_model() -> bool:
-    return provider() != "voyage"
+    return provider() == "local"
 
 
 # ---------------------------------------------------------------------------
@@ -88,7 +90,7 @@ def uses_local_model() -> bool:
 
 def _get_model():
     # Loaded lazily, once, on first use -- not at import time -- so
-    # importing this module (e.g. for tests, or with EMBEDDING_PROVIDER=voyage)
+    # importing this module (e.g. for tests, or with EMBEDDING_PROVIDER=qwen)
     # doesn't load torch or download a model.
     global _model
     if _model is None:
@@ -121,103 +123,77 @@ def _local_embed(texts: list[str]) -> list[np.ndarray]:
 
 
 # ---------------------------------------------------------------------------
-# Voyage AI
+# Qwen on the Document AI Assist server (NVIDIA DGX Spark)
 # ---------------------------------------------------------------------------
 
+# Texts per request; the server read 32 chunks of 1,000 characters in about
+# 2 s, and the character cap keeps one request from getting very large.
+_QWEN_MAX_TEXTS = 32
+_QWEN_MAX_CHARS = 100_000
 
-def _voyage():
-    """The client for embeddings: also checks EMBEDDING_MODEL is a Voyage model."""
-    model = (settings.EMBEDDING_MODEL or "").strip()
-    client = _voyage_client_for("Voyage AI is selected (EMBEDDING_PROVIDER=voyage)")
-    if not model or "/" in model:
-        # e.g. still "BAAI/bge-large-en-v1.5" -- a Hugging Face name, not a Voyage model
-        raise EmbeddingServiceError(
-            f"EMBEDDING_MODEL is '{model}', which isn't a Voyage AI model -- set it in .env "
-            "to the Voyage model you use (for example voyage-3.5)."
+
+def _qwen_post(batch: list[str]) -> dict:
+    """One /embeddings call (retries and messages: app/services/qwen_server.py)."""
+    from app.services import qwen_server
+
+    try:
+        return qwen_server.post(
+            "/embeddings",
+            {"model": (settings.EMBEDDING_MODEL or "").strip(), "input": batch},
+            model_setting="EMBEDDING_MODEL",
         )
-    return client
+    except qwen_server.QwenServerError as exc:
+        raise EmbeddingServiceError(str(exc)) from exc
 
 
-def _voyage_client_for(purpose: str):
-    """The shared Voyage AI client (embeddings and reranker); needs VOYAGE_API_KEY."""
-    global _voyage_client
-    key = (settings.VOYAGE_API_KEY or "").strip()
-    if not key:
-        raise EmbeddingServiceError(
-            f"{purpose} but VOYAGE_API_KEY isn't set in the API's .env."
-        )
-    if _voyage_client is None:
-        with _voyage_lock:
-            if _voyage_client is None:
-                try:
-                    import voyageai
-                except ImportError as exc:  # pragma: no cover -- depends on the install
-                    raise EmbeddingServiceError(
-                        "The 'voyageai' package isn't installed -- run 'pip install voyageai' on "
-                        "the API server and restart it."
-                    ) from exc
-                _voyage_client = voyageai.Client(
-                    api_key=key,
-                    max_retries=settings.VOYAGE_MAX_RETRIES,
-                    timeout=settings.VOYAGE_TIMEOUT_SECONDS,
-                )
-    return _voyage_client
+def _qwen_embed(texts: list[str]) -> list[np.ndarray]:
+    dims = settings.EMBEDDING_DIMENSIONS
+    vectors: list[np.ndarray] = []
+    tokens = 0
+    started = time.perf_counter()
+    for batch in _batches([t if t.strip() else " " for t in texts], _QWEN_MAX_TEXTS, _QWEN_MAX_CHARS):
+        result = _qwen_post(batch)
+        try:
+            data = sorted(result["data"], key=lambda item: item.get("index", 0))
+            raw = [item["embedding"] for item in data]
+        except (KeyError, TypeError) as exc:
+            raise EmbeddingServiceError(
+                "The Document AI Assist server sent back something that isn't an embeddings answer."
+            ) from exc
+        if len(raw) != len(batch):
+            raise EmbeddingServiceError(
+                f"The Document AI Assist server returned {len(raw)} vectors for {len(batch)} texts."
+            )
+        for values in raw:
+            # Keep the first `dims` numbers (the VECTOR(1024) column) and
+            # scale back to length 1; a shorter vector is left for
+            # _validate_dimension to report.
+            vector = np.asarray(values, dtype=np.float32)[:dims]
+            norm = float(np.linalg.norm(vector))
+            vectors.append(vector / norm if norm > 0 else vector)
+        tokens += int((result.get("usage") or {}).get("total_tokens", 0) or 0)
+    logger.info(
+        "Qwen embeddings: %d text(s), %d tokens, %.1f s (model %s)",
+        len(texts), tokens, time.perf_counter() - started, settings.EMBEDDING_MODEL,
+    )
+    return vectors
 
 
-def _voyage_batches(texts: list[str]):
+def _qwen_query_text(query: str) -> str:
+    # Qwen3-Embedding's documented query format; passages get no instruction.
+    return f"Instruct: {settings.QWEN_EMBEDDING_INSTRUCTION.strip()}\nQuery:{query}"
+
+
+def _batches(texts: list[str], max_texts: int, max_chars: int):
     batch, chars = [], 0
     for text in texts:
-        if batch and (len(batch) >= _VOYAGE_MAX_TEXTS or chars + len(text) > _VOYAGE_MAX_CHARS):
+        if batch and (len(batch) >= max_texts or chars + len(text) > max_chars):
             yield batch
             batch, chars = [], 0
         batch.append(text)
         chars += len(text)
     if batch:
         yield batch
-
-
-def _voyage_error_message(exc: Exception) -> str:
-    name = exc.__class__.__name__
-    detail = str(exc)[:300]
-    if name == "AuthenticationError":
-        return "Voyage AI rejected the API key -- check VOYAGE_API_KEY in .env."
-    if name == "RateLimitError":
-        return "Voyage AI's rate limit was reached -- please try again in a minute."
-    if name in ("APIConnectionError", "Timeout", "ServiceUnavailableError", "ServerError", "TryAgain"):
-        return f"Voyage AI couldn't be reached right now ({detail or name}) -- please try again shortly."
-    if name in ("InvalidRequestError", "MalformedRequestError"):
-        return f"Voyage AI didn't accept the request: {detail}"
-    return f"Voyage AI couldn't create embeddings: {detail or name}"
-
-
-def _voyage_embed(texts: list[str], input_type: str) -> list[np.ndarray]:
-    client = _voyage()
-    vectors: list[np.ndarray] = []
-    tokens = 0
-    for batch in _voyage_batches([t if t.strip() else " " for t in texts]):
-        try:
-            result = client.embed(
-                batch,
-                model=settings.EMBEDDING_MODEL.strip(),
-                input_type=input_type,
-                output_dimension=settings.EMBEDDING_DIMENSIONS,
-            )
-        except EmbeddingServiceError:
-            raise
-        except Exception as exc:  # noqa: BLE001 -- voyageai.error.* and network errors
-            logger.warning("Voyage AI embedding call failed: %s: %s", exc.__class__.__name__, exc)
-            raise EmbeddingServiceError(_voyage_error_message(exc)) from exc
-        if len(result.embeddings) != len(batch):
-            raise EmbeddingServiceError(
-                f"Voyage AI returned {len(result.embeddings)} vectors for {len(batch)} texts."
-            )
-        vectors.extend(np.asarray(v, dtype=np.float32) for v in result.embeddings)
-        tokens += int(getattr(result, "total_tokens", 0) or 0)
-    logger.info(
-        "Voyage AI embeddings: %d %s text(s), %d tokens (model %s)",
-        len(texts), input_type, tokens, settings.EMBEDDING_MODEL,
-    )
-    return vectors
 
 
 # ---------------------------------------------------------------------------
@@ -227,14 +203,14 @@ def _voyage_embed(texts: list[str], input_type: str) -> list[np.ndarray]:
 
 def embed_texts(texts: list[str]) -> list[np.ndarray]:
     """
-    Embeds a batch of document/passage chunks, order-preserving. Local
-    model: plain text, no query prefix. Voyage AI: input_type="document".
-    Called for every chunk of a document being indexed. For a live search
-    question, use embed_query() instead.
+    Embeds a batch of document/passage chunks, order-preserving. Qwen and
+    the local model: plain text, no instruction or prefix. Called for every
+    chunk of a document being indexed. For a live search question, use
+    embed_query() instead.
     """
     if not texts:
         return []
-    result = _voyage_embed(texts, "document") if provider() == "voyage" else _local_embed(texts)
+    result = _qwen_embed(texts) if provider() == "qwen" else _local_embed(texts)
     for vector in result:
         _validate_dimension(vector)
     return result
@@ -243,13 +219,13 @@ def embed_texts(texts: list[str]) -> list[np.ndarray]:
 def embed_query(query: str) -> np.ndarray:
     """
     Embeds a single live search question -- NOT for document chunks (use
-    embed_texts() for those). Local model: prepends
+    embed_texts() for those). Qwen: its "Instruct: ...\\nQuery:" line
+    (QWEN_EMBEDDING_INSTRUCTION). Local model: prepends
     EMBEDDING_QUERY_INSTRUCTION_PREFIX (required by BGE-*-en-v1.5 models).
-    Voyage AI: input_type="query" instead (no prefix). Called from
-    app/services/retrieval.py's search().
+    Called from app/services/retrieval.py's search().
     """
-    if provider() == "voyage":
-        vector = _voyage_embed([query], "query")[0]
+    if provider() == "qwen":
+        vector = _qwen_embed([_qwen_query_text(query)])[0]
     else:
         vector = _local_embed([settings.EMBEDDING_QUERY_INSTRUCTION_PREFIX + query])[0]
     _validate_dimension(vector)
@@ -257,59 +233,64 @@ def embed_query(query: str) -> np.ndarray:
 
 
 def rerank_enabled() -> bool:
-    """True when RERANK_MODEL is set in .env (the reranker is optional and off by default)."""
+    """True when RERANK_MODEL is set in .env (the reranker on the Document AI Assist server; off by default)."""
     return bool((settings.RERANK_MODEL or "").strip())
 
 
 def rerank(query: str, documents: list[str], top_k: int) -> list[tuple[int, float]]:
     """
-    Asks the Voyage AI reranker (RERANK_MODEL) how well each of `documents`
-    answers `query`. Returns up to `top_k` (index into `documents`,
-    relevance score 0-1) pairs, most relevant first. Works whichever
-    EMBEDDING_PROVIDER is used, as long as VOYAGE_API_KEY is set. Raises
+    Asks the reranker model (RERANK_MODEL) on the Document AI Assist server how well
+    each of `documents` answers `query`, through its /rerank endpoint
+    (llama.cpp / Jina style: {model, query, documents, top_n} ->
+    results[{index, relevance_score}]). Returns up to `top_k` (index into
+    `documents`, relevance score) pairs, most relevant first. Raises
     EmbeddingServiceError on failure -- app/services/retrieval.py then falls
-    back to the plain distance order. Questions and chunk text leave this
-    server, as with Voyage embeddings.
+    back to the plain distance order, so chat keeps working.
+
+    Not tried against a real reranker yet (none was installed on the server
+    when this was written): when one is added, check it with
+    GET /api/chat/debug-retrieval, and set RERANK_MIN_SCORE for its score
+    range (some rerankers return scores outside 0-1).
     """
     if not documents or top_k <= 0:
         return []
+    from app.services import qwen_server
+
     model = settings.RERANK_MODEL.strip()
-    client = _voyage_client_for(f"The reranker is switched on (RERANK_MODEL={model})")
     started = time.perf_counter()
     try:
-        result = client.rerank(
-            query,
-            [d if d.strip() else " " for d in documents],
-            model=model,
-            top_k=min(top_k, len(documents)),
-            truncation=True,
+        answer = qwen_server.post(
+            "/rerank",
+            {
+                "model": model,
+                "query": query,
+                "documents": [d if d.strip() else " " for d in documents],
+                "top_n": min(top_k, len(documents)),
+            },
+            model_setting="RERANK_MODEL",
         )
-    except Exception as exc:  # noqa: BLE001 -- voyageai.error.* and network errors
-        logger.warning("Voyage AI rerank call failed: %s: %s", exc.__class__.__name__, exc)
-        raise EmbeddingServiceError(
-            _voyage_error_message(exc).replace("create embeddings", "rerank")
-        ) from exc
-    ranked = []
-    for item in result.results:
-        index = int(item.index)
-        if not 0 <= index < len(documents):
-            raise EmbeddingServiceError(f"Voyage AI's reranker returned an unknown position ({index}).")
-        ranked.append((index, float(item.relevance_score)))
+        ranked = [(int(item["index"]), float(item["relevance_score"])) for item in answer["results"]]
+    except qwen_server.QwenServerError as exc:
+        raise EmbeddingServiceError(str(exc)) from exc
+    except (KeyError, TypeError, ValueError) as exc:
+        raise EmbeddingServiceError("The reranker on the Document AI Assist server sent back an unexpected answer.") from exc
+    if any(not 0 <= index < len(documents) for index, _ in ranked):
+        raise EmbeddingServiceError("The reranker returned an unknown position.")
     ranked.sort(key=lambda pair: pair[1], reverse=True)
     logger.info(
-        "Voyage AI rerank: %d candidates, %d tokens, %.0f ms (model %s)",
-        len(documents),
-        int(getattr(result, "total_tokens", 0) or 0),
-        (time.perf_counter() - started) * 1000,
-        model,
+        "Rerank: %d candidates, %.0f ms (model %s)",
+        len(documents), (time.perf_counter() - started) * 1000, model,
     )
-    return ranked
+    return ranked[:top_k]
 
 
 def warm_up() -> None:
-    """Loads the local model at start-up so the first upload doesn't wait; nothing to do for Voyage AI."""
-    if uses_local_model():
-        embed_texts(["warm-up"])
+    """
+    Loads the model at start-up so the first upload doesn't wait: the model
+    on the Document AI Assist server (which loads models on first use), or the
+    local model on this machine.
+    """
+    embed_texts(["warm-up"])
 
 
 def to_vector_literal(vector: np.ndarray) -> str:

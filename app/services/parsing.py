@@ -3,7 +3,8 @@ Extracts plain text from an uploaded file's raw bytes, dispatching on file
 extension. Covers every source format spec §3.2 lists for local upload:
 PDF, DOCX, TXT, CSV, MD, XLSX.
 
-PDF pages with no stored text (scanned / image-only) are read with Claude
+PDF pages with no stored text (scanned / image-only) are read with Qwen
+on the Document AI Assist server
 when OCR_ENABLED is on -- see app/services/ocr.py.
 """
 
@@ -50,7 +51,7 @@ def _extract_pdf(filename: str, content: bytes) -> str:
     reader = PdfReader(io.BytesIO(content))
     pages = [page.extract_text() or "" for page in reader.pages]
     if ocr.enabled():
-        # scanned / image-only pages are read with Claude; typed pages are kept as they are
+        # scanned / image-only pages are read with Qwen; typed pages are kept as they are
         pages = ocr.fill_image_pages(filename, content, pages)
     return "\n\n".join(pages)
 
