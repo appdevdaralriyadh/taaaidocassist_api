@@ -59,7 +59,7 @@ from app.schemas import (
     DebugRetrievalResponse,
 )
 from app.services import retrieval
-from app.services.embeddings import EmbeddingServiceError
+from app.services.embeddings import EmbeddingServiceError, rerank, rerank_enabled
 
 router = APIRouter()
 logger = logging.getLogger("darai.chat")
@@ -93,8 +93,14 @@ _GENERAL_SYSTEM_PROMPT_TEMPLATE = (
 # accepted.
 _MARKER_DOCUMENTS = "[[DOCUMENTS]]"
 _MARKER_GENERAL = "[[GENERAL]]"
-_MARKER_END_RE = re.compile(r"\s*\[\[(DOCUMENTS|GENERAL)\]\]\s*$", re.IGNORECASE)
-_MARKER_START_RE = re.compile(r"^\s*\[\[(DOCUMENTS|GENERAL)\]\]\s*", re.IGNORECASE)
+# Lenient: Qwen now and then bolds it or makes up a variant such as
+# **[[DOCUMENTS_NOT_COVERED]]** -- still a marker, and never shown.
+_MARKER_END_RE = re.compile(
+    r"\s*[*_`]*\s*\[\[\s*(DOCUMENTS|GENERAL)[A-Z_ -]*\]\]\s*[*_`]*\s*$", re.IGNORECASE
+)
+_MARKER_START_RE = re.compile(
+    r"^\s*[*_`]*\s*\[\[\s*(DOCUMENTS|GENERAL)[A-Z_ -]*\]\]\s*[*_`]*\s*", re.IGNORECASE
+)
 # How many times a reply that was only the marker is asked again
 _EMPTY_REPLY_RETRIES = 2
 
@@ -140,6 +146,37 @@ def _now_line() -> str:
         f"({tz_name}, UTC{offset[:3]}:{offset[3:]}). Use it for questions about "
         "today's date or the current time."
     )
+
+
+# A [[DOCUMENTS]] answer whose best reranker score against the passages is
+# below this is treated as general knowledge (see _answer_uses_passages).
+# Measured with Qwen3-Reranker-4B (Dec 2026): answers taken from the
+# passages, and "the documents don't cover it" answers, score 0.95-1.0;
+# general-knowledge answers 0.000-0.005.
+_ANSWER_SUPPORT_MIN_SCORE = 0.1
+
+
+def _answer_uses_passages(reply: str, matches: list[retrieval.RetrievedChunk]) -> bool:
+    """
+    Whether a reply the model labelled [[DOCUMENTS]] is really based on the
+    passages: the reranker scores the reply against each passage. Qwen now
+    and then labels a general-knowledge answer [[DOCUMENTS]] (seen in longer
+    Arabic conversations), which would show it as KNOWLEDGE BASE with
+    document sources. Only with the reranker on (RERANK_MODEL); when it's
+    off or fails, the model's label is kept (True).
+    """
+    if not rerank_enabled() or not matches or not reply.strip():
+        return True
+    try:
+        ranked = rerank(reply[:2000], [m.chunk_text for m in matches], 1)
+    except EmbeddingServiceError as exc:
+        logger.warning("Answer check with the reranker failed -- keeping the model's label: %s", exc)
+        return True
+    best = ranked[0][1] if ranked else 0.0
+    if best < _ANSWER_SUPPORT_MIN_SCORE:
+        logger.info("Answer labelled DOCUMENTS scores %.3f against the passages -- shown as general knowledge", best)
+        return False
+    return True
 
 
 def _split_marker(reply: str) -> tuple[str, Optional[str]]:
@@ -330,6 +367,8 @@ def send_message(
                 status_code=503,
                 detail="The assistant's answer came back empty -- please try again.",
             )
+        if marker != "GENERAL" and not _answer_uses_passages(reply_text, matches):
+            marker = "GENERAL"
         if marker == "GENERAL":
             # The passages didn't answer it: shown and stored as a general-
             # knowledge answer, without document sources
