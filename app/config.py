@@ -169,7 +169,9 @@ class Settings(BaseSettings):
     # relevant; 0 = keep all) are dropped -- if none are left the question
     # is answered from general knowledge. If the reranker call fails, the
     # plain distance order is used, so chat keeps working. No re-ingest
-    # needed to switch it on/off. Not yet tried with a real reranker.
+    # needed to switch it on/off. Tested with Qwen3-Reranker-4B on the Spark
+    # (RERANK_MODEL=huggingface.co/gscoppino/qwen3-reranker-4b-gguf-llama_cpp:Q8_0):
+    # scores 0-1, about 0.2 s per question, English and Arabic.
     RERANK_MODEL: str = ""
     RERANK_CANDIDATES: int = 20
     RERANK_MIN_SCORE: float = 0.0

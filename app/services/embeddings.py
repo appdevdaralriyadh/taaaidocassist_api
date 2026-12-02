@@ -241,16 +241,16 @@ def rerank(query: str, documents: list[str], top_k: int) -> list[tuple[int, floa
     """
     Asks the reranker model (RERANK_MODEL) on the Document AI Assist server how well
     each of `documents` answers `query`, through its /rerank endpoint
-    (llama.cpp / Jina style: {model, query, documents, top_n} ->
+    (QWEN_BASE_URL without "/v1" + /rerank; llama.cpp / Jina style: {model, query, documents, top_n} ->
     results[{index, relevance_score}]). Returns up to `top_k` (index into
     `documents`, relevance score) pairs, most relevant first. Raises
     EmbeddingServiceError on failure -- app/services/retrieval.py then falls
     back to the plain distance order, so chat keeps working.
 
-    Not tried against a real reranker yet (none was installed on the server
-    when this was written): when one is added, check it with
-    GET /api/chat/debug-retrieval, and set RERANK_MIN_SCORE for its score
-    range (some rerankers return scores outside 0-1).
+    Tested with Qwen3-Reranker-4B on the DGX Spark (Dec 2026): scores are
+    0-1, close to 1 for a passage that answers the question and close to 0
+    for one that doesn't; Arabic works. Check real questions with
+    GET /api/chat/debug-retrieval before setting RERANK_MIN_SCORE.
     """
     if not documents or top_k <= 0:
         return []
@@ -268,6 +268,7 @@ def rerank(query: str, documents: list[str], top_k: int) -> list[tuple[int, floa
                 "top_n": min(top_k, len(documents)),
             },
             model_setting="RERANK_MODEL",
+            outside_v1=True,
         )
         ranked = [(int(item["index"]), float(item["relevance_score"])) for item in answer["results"]]
     except qwen_server.QwenServerError as exc:

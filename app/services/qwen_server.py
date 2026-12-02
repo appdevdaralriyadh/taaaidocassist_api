@@ -1,9 +1,10 @@
 """
 Calls to the company's own AI server (NVIDIA DGX Spark, QWEN_BASE_URL) --
-its OpenAI-style API (/embeddings, /chat/completions). Used by
-app/services/embeddings.py (EMBEDDING_PROVIDER=qwen) and
-app/api/routes/chat.py (CHAT_PROVIDER=qwen). Nothing sent here leaves the
-company network.
+its OpenAI-style API (/embeddings, /chat/completions) and its reranker
+(/rerank, which Docker Model Runner serves one level up: .../engines/rerank,
+not .../engines/v1/rerank). Used by app/services/embeddings.py,
+app/api/routes/chat.py and app/services/ocr.py. Nothing sent here leaves
+the company network.
 
 post() retries QWEN_MAX_RETRIES times when the server is busy (HTTP 429 /
 5xx) or can't be reached, and raises QwenServerError -- whose message is
@@ -20,12 +21,15 @@ class QwenServerError(RuntimeError):
     """The Document AI Assist server couldn't be used -- the message is shown to people."""
 
 
-def post(path: str, body: dict, model_setting: str, timeout: float | None = None) -> dict:
+def post(
+    path: str, body: dict, model_setting: str, timeout: float | None = None, outside_v1: bool = False
+) -> dict:
     """
     POSTs `body` to QWEN_BASE_URL + `path` and returns the JSON answer.
     `model_setting` is the .env name holding body["model"] (named in the
     "model not found" message). `timeout` (seconds) defaults to
-    QWEN_TIMEOUT_SECONDS.
+    QWEN_TIMEOUT_SECONDS. `outside_v1=True` drops a trailing "/v1" from
+    QWEN_BASE_URL first (for /rerank).
     """
     import requests
 
@@ -34,6 +38,9 @@ def post(path: str, body: dict, model_setting: str, timeout: float | None = None
     base = (settings.QWEN_BASE_URL or "").strip().rstrip("/")
     if not base:
         raise QwenServerError("QWEN_BASE_URL isn't set in the API's .env.")
+    models_list = base + "/models"
+    if outside_v1 and base.endswith("/v1"):
+        base = base[: -len("/v1")]
     url = base + path
     attempts = max(0, settings.QWEN_MAX_RETRIES) + 1
     retry_reason = ""
@@ -54,7 +61,7 @@ def post(path: str, body: dict, model_setting: str, timeout: float | None = None
             if response.status_code == 404:
                 raise QwenServerError(
                     f"The Document AI Assist server has no model '{body.get('model')}' -- set {model_setting} "
-                    f"in .env to a name it lists ({base}/models). ({detail})"
+                    f"in .env to a name it lists ({models_list}). ({detail})"
                 )
             if response.status_code != 429 and response.status_code < 500:
                 raise QwenServerError(
