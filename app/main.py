@@ -44,7 +44,7 @@ _log_ai_services()
 # Local dev only — the Angular dev server's origin.
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:4200"],
+    allow_origins=["http://localhost:4200","https://dardocaitest.daralriyadh.com/"],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
