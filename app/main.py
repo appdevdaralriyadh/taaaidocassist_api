@@ -41,10 +41,11 @@ def _log_ai_services() -> None:
 
 _log_ai_services()
 
-# Local dev only — the Angular dev server's origin.
+# Sites allowed to call the API from the browser: the Angular dev server and
+# the test site. Origins are matched exactly -- no trailing "/" or path.
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:4200","https://dardocaitest.daralriyadh.com/"],
+    allow_origins=["http://localhost:4200", "https://dardocaitest.daralriyadh.com"],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
