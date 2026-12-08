@@ -75,14 +75,26 @@ from sqlalchemy.orm import declarative_base, relationship
 Base = declarative_base()
 
 
+ROLE_USER = "user"
+ROLE_ADMIN = "admin"
+
+
 class User(Base):
     __tablename__ = "DarAI_Users"
 
     Id = Column(Integer, primary_key=True, autoincrement=True)
     EntraObjectId = Column(Unicode(100), nullable=False, unique=True)
     DisplayName = Column(Unicode(100))
+    # 'user' (default) or 'admin' -- set by hand in the database
+    # (sql/sqlserver2025/007_user_roles.sql). Admins get Settings and
+    # Data Management (app/api/dependencies.require_admin).
+    Role = Column(Unicode(20), nullable=False, default=ROLE_USER, server_default=ROLE_USER)
 
     chat_messages = relationship("ChatMessage", back_populates="user")
+
+    @property
+    def is_admin(self) -> bool:
+        return (self.Role or "").strip().lower() == ROLE_ADMIN
 
 
 class ChatMessage(Base):

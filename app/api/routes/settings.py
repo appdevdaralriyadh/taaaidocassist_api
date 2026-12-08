@@ -7,15 +7,14 @@ for the list of settings, their sections, ranges and storage rules).
   POST /api/settings/reset    reset some settings  {"keys": [...]}, or all ({})
   GET  /api/settings/changes  recent change log
 
-Values are in the units the page shows (50 = 50%). Who may change settings
-is decided by app_settings.can_manage_settings() -- currently any signed-in
-user.
+Values are in the units the page shows (50 = 50%). Admins only: every
+endpoint here returns 403 for anyone else (app/api/dependencies.require_admin).
 """
 
 from fastapi import APIRouter, Depends, Query
 from sqlalchemy.orm import Session
 
-from app.api.dependencies import get_current_user
+from app.api.dependencies import get_current_user, require_admin
 from app.db.models import User
 from app.db.session import get_db
 from app.schemas import (
@@ -26,7 +25,8 @@ from app.schemas import (
 )
 from app.services import app_settings
 
-router = APIRouter()
+# Admins only (DarAI_Users.Role = 'admin')
+router = APIRouter(dependencies=[Depends(require_admin)])
 
 
 @router.get("", response_model=SettingsResponse)

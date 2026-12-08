@@ -18,8 +18,8 @@ Reading: get_effective() returns every setting's current internal value,
 cached briefly so an upload doesn't hit the database per threshold; the
 cache is cleared whenever settings are saved or reset.
 
-Who may change settings: currently any signed-in user (one user today).
-can_manage_settings() is the single place to restrict that later.
+Who may change settings: admins only (DarAI_Users.Role = 'admin'), see
+can_manage_settings().
 """
 
 import threading
@@ -300,9 +300,9 @@ def describe(db: Session) -> dict:
 
 
 def can_manage_settings(user: User) -> bool:
-    # Currently every signed-in user (one user today). Restrict here later --
-    # e.g. by user id or an admin flag -- without touching the rest.
-    return True
+    # Admins only (DarAI_Users.Role = 'admin'); the Settings routes also
+    # turn everyone else away (app/api/dependencies.require_admin).
+    return user.is_admin
 
 
 def _check_access(user: User) -> None:

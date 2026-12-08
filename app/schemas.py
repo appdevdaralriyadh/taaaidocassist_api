@@ -21,6 +21,15 @@ class LoginResponse(BaseModel):
     access_token: str
     token_type: str = "bearer"
     display_name: Optional[str] = None
+    role: str = "user"  # 'user' or 'admin' (DarAI_Users.Role)
+
+
+class MeResponse(BaseModel):
+    """GET /api/auth/me -- who is signed in and what they may see."""
+
+    display_name: Optional[str] = None
+    role: str  # 'user' or 'admin'
+    is_admin: bool
 
 
 class ChatMessageRequest(BaseModel):

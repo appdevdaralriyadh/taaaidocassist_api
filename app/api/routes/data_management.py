@@ -1,6 +1,6 @@
 """
-Data management (spec §3.6, §8 build order item 5): equal-permission,
-destructive controls shared by both accounts --
+Data management (spec §3.6, §8 build order item 5): destructive controls
+for admins --
 
   - Clear knowledge base: wipes every DarAI_DocumentChunks row (plus the
     version history, archived chunks and Deleted documents), then every
@@ -14,11 +14,12 @@ destructive controls shared by both accounts --
   - Clear chat history: deletes DarAI_ChatHistory rows for one or more
     selected accounts, then removes any DarAI_Conversations row left with
     zero messages (so the Angular sidebar's conversation list actually
-    empties out too, not just the chat history view). Either account can
-    clear its own or the other account's history (spec §3.5) -- no role
-    check, since both accounts have identical permissions (spec §3.1);
-    the frontend's own Yes/No confirmation is the gate here (no
-    typed-confirmation requirement on this endpoint).
+    empties out too, not just the chat history view). An admin can clear
+    any account's history; the frontend's own Yes/No confirmation is the
+    gate here (no typed-confirmation requirement on this endpoint).
+
+Every endpoint here is for admins only (DarAI_Users.Role = 'admin'):
+anyone else gets 403 (app/api/dependencies.require_admin).
 
 Both endpoints are additive-safe in the sense that they only ever touch
 the table(s) they say they touch: clearing history never touches
@@ -29,7 +30,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy import exists
 from sqlalchemy.orm import Session
 
-from app.api.dependencies import get_current_user
+from app.api.dependencies import get_current_user, require_admin
 from app.db.models import (
     ChatMessage,
     Conversation,
@@ -49,7 +50,8 @@ from app.schemas import (
     ClearKnowledgeBaseResponse,
 )
 
-router = APIRouter()
+# Admins only (DarAI_Users.Role = 'admin')
+router = APIRouter(dependencies=[Depends(require_admin)])
 
 _REQUIRED_CONFIRMATION = "DELETE"
 
