@@ -59,7 +59,7 @@ from sqlalchemy.orm import Session
 
 from app.config import settings
 from app.db.models import IngestionJob, IngestionJobItem, SourceConnection, User
-from app.services import app_settings, cloud_sync
+from app.services import access, app_settings, cloud_sync
 from app.services.embeddings import embed_texts, uses_local_model, warm_up
 from app.services.ingestion import (
     _extract_chunks,
@@ -799,6 +799,12 @@ def start_due_syncs(db: Session) -> list[int]:
         # whose sign-in is stored); Google Drive as whoever connected it.
         user = db.get(User, onedrive_auth.owner_user_id(connection) or connection.CreatedBy)
         if user is None:
+            continue
+        # Blocked in DarAI_AllowedUsers: their automatic syncs stop too. A
+        # person with no Email yet (hasn't signed in since the allow-list
+        # came in) can't be checked, so their syncs carry on until they do.
+        if user.Email and not access.is_allowed(db, user.Email):
+            logger.debug("Skipped automatic sync of connection %s: %s is not an allowed user", connection.Id, user.Email)
             continue
         try:
             list_fn, fetch_fn = cloud_sync.source_functions(connection)

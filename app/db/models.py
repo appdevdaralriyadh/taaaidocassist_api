@@ -89,12 +89,31 @@ class User(Base):
     # (sql/sqlserver2025/007_user_roles.sql). Admins get Settings and
     # Data Management (app/api/dependencies.require_admin).
     Role = Column(Unicode(20), nullable=False, default=ROLE_USER, server_default=ROLE_USER)
+    # The Microsoft sign-in name (normally the email), lower-case, written at
+    # every sign-in (sql/sqlserver2025/008_allowed_users.sql). Checked
+    # against DarAI_AllowedUsers on every request (app/services/access.py).
+    Email = Column(Unicode(256), nullable=True)
 
     chat_messages = relationship("ChatMessage", back_populates="user")
 
     @property
     def is_admin(self) -> bool:
         return (self.Role or "").strip().lower() == ROLE_ADMIN
+
+
+class AllowedUser(Base):
+    """
+    Who may sign in (sql/sqlserver2025/008_allowed_users.sql). Filled in by
+    hand; the app only reads it. IsActive = 0 blocks the person straight away.
+    """
+
+    __tablename__ = "DarAI_AllowedUsers"
+
+    Id = Column(Integer, primary_key=True, autoincrement=True)
+    Email = Column(Unicode(256), nullable=False, unique=True)
+    IsActive = Column(Boolean, nullable=False, default=True, server_default=text("1"))
+    CreatedAt = Column(DateTime, nullable=True, server_default=func.sysutcdatetime())
+    CreatedBy = Column(Unicode(256), nullable=True)
 
 
 class ChatMessage(Base):
