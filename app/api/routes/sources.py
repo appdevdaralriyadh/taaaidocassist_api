@@ -47,6 +47,11 @@ quietly whenever that person opens the OneDrive page.
 
 DELETE /connections/{id}?documents=keep|delete removes a folder from sync,
 either keeping its documents in the Library or moving them to Deleted.
+
+One connection per folder: connecting a folder that is already connected
+(by anyone, through any link) is refused with 409 -- use Sync Now on the
+existing one. A folder's automatic sync starts only after its first sync
+has run to the end (cloud_sync.first_sync_done).
 """
 
 import json
@@ -91,6 +96,7 @@ def _to_item(
         last_sync_error=connection.LastSyncError,
         schedule_hours=cloud_sync.schedule_hours(connection),
         next_sync_at=cloud_sync.next_sync_at(db, connection),
+        waiting_for_first_sync=cloud_sync.waiting_for_first_sync(db, connection),
         auth_mode=cloud_sync.auth_mode(connection),
         document_count=cloud_sync.connection_document_count(db, connection),
         auto_sync_account=_auto_sync_account(db, connection),
@@ -246,18 +252,22 @@ def connect_googledrive(
     config = {"folder_id": folder_id, "path": folder.get("name", "")}
     if payload.schedule_hours in cloud_sync.SCHEDULE_OPTIONS and payload.schedule_hours:
         config["schedule_hours"] = payload.schedule_hours
-    connection = SourceConnection(
-        SourceType="googledrive",
-        DisplayLabel=label,
-        ConfigJson=json.dumps(config),
-        Secret=None,
-        CreatedBy=user.Id,
-    )
-    db.add(connection)
-    db.flush()  # assigns connection.Id without ending the transaction
+    # A folder can be connected only once (by anyone); the lock covers the
+    # check up to the commit in start_sync.
+    with cloud_sync.CONNECT_LOCK:
+        cloud_sync.ensure_folder_not_connected(db, "googledrive", config)
+        connection = SourceConnection(
+            SourceType="googledrive",
+            DisplayLabel=label,
+            ConfigJson=json.dumps(config),
+            Secret=None,
+            CreatedBy=user.Id,
+        )
+        db.add(connection)
+        db.flush()  # assigns connection.Id without ending the transaction
 
-    list_fn, fetch_fn = _source_fns(connection, payload.access_token)
-    job_id = jobs.start_sync(db, connection=connection, user=user, list_fn=list_fn, fetch_fn=fetch_fn)
+        list_fn, fetch_fn = _source_fns(connection, payload.access_token)
+        job_id = jobs.start_sync(db, connection=connection, user=user, list_fn=list_fn, fetch_fn=fetch_fn)
     db.refresh(connection)
     return ConnectStartResponse(connection=_to_item(db, connection, user.DisplayName), job_id=job_id)
 
@@ -282,22 +292,26 @@ def connect_onedrive(
     config = {"drive_id": drive_id, "item_id": item_id, "path": base_path}
     if payload.schedule_hours in cloud_sync.SCHEDULE_OPTIONS and payload.schedule_hours:
         config["schedule_hours"] = payload.schedule_hours
-    connection = SourceConnection(
-        SourceType="onedrive",
-        DisplayLabel=label,
-        ConfigJson=json.dumps(config),
-        Secret=None,
-        CreatedBy=user.Id,
-    )
-    if config.get("schedule_hours"):
-        # automatic sync from the start: keep a renewable permission for you
-        # (checked before anything is saved)
-        _grant(connection, payload.api_token, user)
-    db.add(connection)
-    db.flush()
+    # A folder can be connected only once (by anyone), whichever link is
+    # used; the lock covers the check up to the commit in start_sync.
+    with cloud_sync.CONNECT_LOCK:
+        cloud_sync.ensure_folder_not_connected(db, "onedrive", config)
+        connection = SourceConnection(
+            SourceType="onedrive",
+            DisplayLabel=label,
+            ConfigJson=json.dumps(config),
+            Secret=None,
+            CreatedBy=user.Id,
+        )
+        if config.get("schedule_hours"):
+            # automatic sync from the start: keep a renewable permission for you
+            # (checked before anything is saved)
+            _grant(connection, payload.api_token, user)
+        db.add(connection)
+        db.flush()
 
-    list_fn, fetch_fn = _source_fns(connection, payload.access_token)
-    job_id = jobs.start_sync(db, connection=connection, user=user, list_fn=list_fn, fetch_fn=fetch_fn)
+        list_fn, fetch_fn = _source_fns(connection, payload.access_token)
+        job_id = jobs.start_sync(db, connection=connection, user=user, list_fn=list_fn, fetch_fn=fetch_fn)
     db.refresh(connection)
     return ConnectStartResponse(connection=_to_item(db, connection, user.DisplayName), job_id=job_id)
 

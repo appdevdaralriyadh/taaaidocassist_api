@@ -58,7 +58,7 @@ from sqlalchemy import func, update
 from sqlalchemy.orm import Session
 
 from app.config import settings
-from app.db.models import IngestionJob, IngestionJobItem, SourceConnection, User
+from app.db.models import Document, IngestionJob, IngestionJobItem, SourceConnection, User
 from app.services import access, app_settings, cloud_sync
 from app.services.embeddings import embed_texts, uses_local_model, warm_up
 from app.services.ingestion import (
@@ -80,6 +80,8 @@ _UPKEEP_SECONDS = 30
 
 # Checking versions + saving: one file at a time across the whole process.
 SAVE_LOCK = threading.Lock()
+# check "nothing of this folder is syncing" and queue the new sync as one step
+_start_lock = threading.Lock()
 
 _pool = ThreadPoolExecutor(max_workers=max(1, settings.JOB_WORKERS), thread_name_prefix="ingest")
 _state_lock = threading.Lock()
@@ -387,32 +389,60 @@ def start_sync(
     fetch_fn: Callable[[dict], bytes],
     automatic: bool = False,
 ) -> int:
-    """Queues a sync of one connection and starts it. Returns the job id."""
-    active = (
-        db.query(IngestionJob)
-        .filter(
-            IngestionJob.JobType == "sync",
-            IngestionJob.ConnectionId == connection.Id,
-            IngestionJob.Status.in_(ACTIVE_STATUSES),
+    """
+    Queues a sync of one connection and starts it. Returns the job id.
+    409 when this connection is already syncing, or when another connection
+    to the same cloud folder is (folders connected twice before that was
+    refused -- they must not sync side by side).
+    """
+    with _start_lock:
+        active = (
+            db.query(IngestionJob)
+            .filter(
+                IngestionJob.JobType == "sync",
+                IngestionJob.ConnectionId == connection.Id,
+                IngestionJob.Status.in_(ACTIVE_STATUSES),
+            )
+            .first()
         )
-        .first()
-    )
-    if active is not None:
-        raise HTTPException(
-            status_code=409,
-            detail="This folder is already syncing -- its progress is shown below.",
+        if active is not None:
+            raise HTTPException(
+                status_code=409,
+                detail="This folder is already syncing -- its progress is shown below.",
+            )
+        twins = cloud_sync.connections_of_folder(
+            db, connection.SourceType, json.loads(connection.ConfigJson), exclude_id=connection.Id
         )
-    job = IngestionJob(
-        JobType="sync",
-        ConnectionId=connection.Id,
-        Status="queued",
-        StartedBy=user.Id,
-        Message=(cloud_sync.AUTOMATIC_PREFIX if automatic else "") + "Waiting to start...",
-    )
-    db.add(job)
-    db.flush()
-    job_id = job.Id
-    db.commit()
+        if twins:
+            busy = (
+                db.query(SourceConnection.DisplayLabel)
+                .join(IngestionJob, IngestionJob.ConnectionId == SourceConnection.Id)
+                .filter(
+                    IngestionJob.JobType == "sync",
+                    IngestionJob.ConnectionId.in_([t.Id for t in twins]),
+                    IngestionJob.Status.in_(ACTIVE_STATUSES),
+                )
+                .first()
+            )
+            if busy is not None:
+                raise HTTPException(
+                    status_code=409,
+                    detail=(
+                        f"The same folder is already syncing as \"{busy[0]}\" -- wait for that sync "
+                        "to finish."
+                    ),
+                )
+        job = IngestionJob(
+            JobType="sync",
+            ConnectionId=connection.Id,
+            Status="queued",
+            StartedBy=user.Id,
+            Message=(cloud_sync.AUTOMATIC_PREFIX if automatic else "") + "Waiting to start...",
+        )
+        db.add(job)
+        db.flush()
+        job_id = job.Id
+        db.commit()
     with _state_lock:
         _mine_jobs.add(job_id)
     threading.Thread(
@@ -574,15 +604,21 @@ def _run_sync_job(
             res = cloud_sync.FileResult(path, "skipped", reason, external_id=external_id)
             results.append(res)
             cloud_sync._add_item(db, job_id, res)
-        # Files skipped earlier as unreadable (no text) and unchanged since:
-        # skipped again without downloading them.
+        # Files skipped earlier as unreadable (no text) or flagged by Google
+        # as possibly harmful, and unchanged since: skipped again without
+        # downloading them.
         known_unreadable = cloud_sync.unreadable_map(db.get(SourceConnection, connection_id))
         tags = {e.get("external_id"): e.get("version_tag") for e in target_files}
         to_sync = []
         for entry in target_files:
             eid, tag = entry.get("external_id"), entry.get("version_tag")
-            if eid and tag and known_unreadable.get(eid) == cloud_sync.unreadable_key(tag):
-                res = cloud_sync.unreadable_result(entry)
+            known = known_unreadable.get(eid) if eid and tag else None
+            if known is not None and known in (cloud_sync.unreadable_key(tag), cloud_sync.flagged_key(tag)):
+                res = (
+                    cloud_sync.flagged_result(entry)
+                    if known == cloud_sync.flagged_key(tag)
+                    else cloud_sync.unreadable_result(entry)
+                )
                 results.append(res)
                 cloud_sync._add_item(db, job_id, res)
             else:
@@ -635,7 +671,11 @@ def _run_sync_job(
         cloud_sync.set_unreadable_map(
             connection,
             {
-                r.external_id: cloud_sync.unreadable_key(tags[r.external_id])
+                r.external_id: (
+                    cloud_sync.flagged_key(tags[r.external_id])
+                    if getattr(r, "flagged", False)
+                    else cloud_sync.unreadable_key(tags[r.external_id])
+                )
                 for r in results
                 if getattr(r, "unreadable", False) and r.external_id and tags.get(r.external_id)
             },
@@ -866,7 +906,31 @@ def start_upkeep() -> None:
 # ---------------------------------------------------------------------------
 
 
-def item_dict(item: IngestionJobItem) -> dict:
+def _related_documents(db: Session, rows: list) -> dict:
+    """
+    {document id: {document_id, path, source}} for the documents that items
+    point to with RelatedDocumentId -- the copy already in the Library
+    ("Already in library") or the newer edition ("Older edition") -- so the
+    page can show both paths side by side.
+    """
+    ids = sorted({r.RelatedDocumentId for r in rows if r.RelatedDocumentId})
+    found: dict = {}
+    for start in range(0, len(ids), 1000):  # SQL Server allows ~2100 parameters
+        docs = (
+            db.query(Document.Id, Document.FileName, Document.SourcePath, Document.SourceType)
+            .filter(Document.Id.in_(ids[start : start + 1000]))
+            .all()
+        )
+        for doc in docs:
+            found[doc.Id] = {
+                "document_id": doc.Id,
+                "path": doc.SourcePath or doc.FileName,
+                "source": doc.SourceType,
+            }
+    return found
+
+
+def item_dict(item: IngestionJobItem, related: Optional[dict] = None) -> dict:
     try:
         result = json.loads(item.ResultJson) if item.ResultJson else None
     except ValueError:
@@ -881,6 +945,7 @@ def item_dict(item: IngestionJobItem) -> dict:
         "outcome": item.Outcome,
         "message": item.Message,
         "result": result,
+        "related": (related or {}).get(item.RelatedDocumentId) if item.RelatedDocumentId else None,
     }
 
 
@@ -894,7 +959,8 @@ def job_dict(db: Session, job: IngestionJob, *, with_items: bool = True) -> dict
             .order_by(IngestionJobItem.Id)
             .all()
         )
-        items = [item_dict(r) for r in rows]
+        related = _related_documents(db, rows)
+        items = [item_dict(r, related) for r in rows]
         if job.JobType == "sync":
             counts: dict = {}
             for it in items:

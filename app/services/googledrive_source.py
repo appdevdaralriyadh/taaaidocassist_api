@@ -42,6 +42,7 @@ called for every request, so a long sync never runs on an expired token.
 import json
 import re
 import threading
+import time
 from pathlib import Path
 from typing import Callable, Optional, Union
 from urllib.parse import urlparse
@@ -89,6 +90,31 @@ class GoogleDrivePathError(ValueError):
 
 class GoogleDriveConnectionError(RuntimeError):
     """The parsed folder couldn't be reached with the given access token."""
+
+
+class GoogleDriveFlaggedFile(GoogleDriveConnectionError):
+    """
+    Google has flagged the file as possibly harmful (malware / abuse:
+    "cannotDownloadAbusiveFile"). Only its owner, or a manager of the shared
+    drive, may still download it -- never a Viewer such as the app's service
+    account, so sharing the folder again doesn't help. The sync shows it as
+    Skipped and doesn't try again until the file changes.
+    """
+
+
+FLAGGED_FILE_DETAIL = (
+    "Google has flagged this file as possibly harmful (malware or abuse), so Google Drive "
+    "won't let the app download it. If the file is safe, its owner can download it from "
+    "Google Drive and put a clean copy in the folder in its place, or add it on the Upload page."
+)
+
+# Temporary Google problems ("503 Service Unavailable", rate limits -- the
+# latter sometimes sent as 403): asked again after these waits (seconds)
+# before the file or folder counts as failed. Network drops / time-outs too.
+_RETRY_STATUSES = {429, 500, 502, 503, 504}
+_RETRY_REASONS = {"rateLimitExceeded", "userRateLimitExceeded"}
+_RETRY_WAITS = (2, 5, 10)
+_RETRY_AFTER_MAX = 30
 
 
 # ---------------------------------------------------------------------------
@@ -254,7 +280,44 @@ def _google_error_reason(resp: requests.Response) -> Optional[str]:
     return error.get("status") or error.get("message")
 
 
+def _is_temporary(resp: requests.Response) -> bool:
+    if resp.status_code in _RETRY_STATUSES:
+        return True
+    return resp.status_code == 403 and _google_error_reason(resp) in _RETRY_REASONS
+
+
+def _retry_wait(resp: requests.Response, default: float) -> float:
+    """Google's Retry-After (seconds) when it sends one, within reason."""
+    try:
+        return min(float(resp.headers.get("Retry-After", "")), _RETRY_AFTER_MAX)
+    except ValueError:
+        return default
+
+
+def _get(url: str, access_token: TokenSource, params: dict, timeout: int) -> requests.Response:
+    """
+    GET a Drive API URL, asking again (up to len(_RETRY_WAITS) more times)
+    when Google has a temporary problem or the network drops. The token is
+    fetched again for every try. The last answer is returned as it is, for
+    _raise_for_response.
+    """
+    for wait in (*_RETRY_WAITS, None):
+        try:
+            resp = requests.get(url, headers=_headers(access_token), params=params, timeout=timeout)
+        except (requests.ConnectionError, requests.Timeout):
+            if wait is None:
+                raise
+            time.sleep(wait)
+            continue
+        if wait is None or not _is_temporary(resp):
+            return resp
+        time.sleep(_retry_wait(resp, wait))
+    raise AssertionError("unreachable")
+
+
 def _raise_for_response(resp: requests.Response, action: str, *, as_service: bool = False) -> None:
+    if resp.status_code == 403 and _google_error_reason(resp) == "cannotDownloadAbusiveFile":
+        raise GoogleDriveFlaggedFile(FLAGGED_FILE_DETAIL)
     if as_service and resp.status_code in (401, 403, 404):
         reason = _google_error_reason(resp)
         if resp.status_code == 403 and reason == "accessNotConfigured":
@@ -335,9 +398,9 @@ def resolve_folder(access_token: TokenSource, folder_id: str) -> dict:
     mimeType).
     """
     url = f"{_DRIVE_API}/files/{folder_id}"
-    resp = requests.get(
+    resp = _get(
         url,
-        headers=_headers(access_token),
+        access_token,
         params={"fields": "id,name,mimeType", "supportsAllDrives": "true"},
         timeout=30,
     )
@@ -361,9 +424,7 @@ def _list_children(access_token: TokenSource, folder_id: str) -> list[dict]:
     while True:
         if page_token:
             params["pageToken"] = page_token
-        resp = requests.get(
-            f"{_DRIVE_API}/files", headers=_headers(access_token), params=params, timeout=30
-        )
+        resp = _get(f"{_DRIVE_API}/files", access_token, params=params, timeout=30)
         _raise_for_response(resp, "listing folder contents", as_service=callable(access_token))
         body = resp.json()
         children.extend(body.get("files", []))
@@ -482,14 +543,12 @@ def fetch_file_content(access_token: TokenSource, entry: dict) -> bytes:
     if mime_type in _EXPORT_MIME_TYPES:
         export_mime, _ext = _EXPORT_MIME_TYPES[mime_type]
         url = f"{_DRIVE_API}/files/{file_id}/export"
-        resp = requests.get(
-            url, headers=_headers(access_token), params={"mimeType": export_mime}, timeout=60
-        )
+        resp = _get(url, access_token, params={"mimeType": export_mime}, timeout=60)
     else:
         url = f"{_DRIVE_API}/files/{file_id}"
-        resp = requests.get(
+        resp = _get(
             url,
-            headers=_headers(access_token),
+            access_token,
             params={"alt": "media", "supportsAllDrives": "true"},
             timeout=60,
         )

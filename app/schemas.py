@@ -360,9 +360,11 @@ class SourceConnectionItem(BaseModel):
     last_sync_error: Optional[str] = None
     # Automatic sync: 0 = off; every N hours otherwise (Google Drive with the
     # service account, or OneDrive with a stored permission). next_sync_at is
-    # when the next one is due (None while off or paused).
+    # when the next one is due (None while off, paused, or waiting for the
+    # folder's first sync to finish -- waiting_for_first_sync).
     schedule_hours: int = 0
     next_sync_at: Optional[datetime] = None
+    waiting_for_first_sync: bool = False
     # OneDrive: whose sign-in automatic syncs use, and whether Microsoft
     # wants that sign-in renewed (automatic sync paused until Reconnect)
     auto_sync_account: Optional[str] = None
@@ -421,6 +423,9 @@ class JobItemOut(BaseModel):
     # when done: uploads -> DocumentUploadResponse fields (or
     # {outcome:'failed'|'cancelled', detail}); syncs -> {status, path, detail}
     result: Optional[dict] = None
+    # the Library document this file was compared with ("Already in
+    # library" / "Older edition"): {document_id, path, source}
+    related: Optional[dict] = None
 
 
 class JobOut(BaseModel):

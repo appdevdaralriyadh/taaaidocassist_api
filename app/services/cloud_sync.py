@@ -45,6 +45,7 @@ IngestionJobItem per file.
 import hashlib
 import json
 import logging
+import threading
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Callable, Optional
@@ -109,6 +110,10 @@ class FileResult:
     # no text to read (scanned / image-only) -- skipped, and not downloaded
     # again until the file changes (see unreadable_map)
     unreadable: bool = False
+    # Google has flagged the file as possibly harmful and won't let the app
+    # download it -- skipped like `unreadable` (which is also set), with its
+    # own message
+    flagged: bool = False
 
 
 def _parse_time(value: Optional[str]) -> Optional[datetime]:
@@ -644,6 +649,18 @@ def unreadable_result(entry: dict, detail: Optional[str] = None) -> FileResult:
     )
 
 
+def flagged_result(entry: dict) -> FileResult:
+    return FileResult(
+        entry["path"], "skipped", googledrive_source.FLAGGED_FILE_DETAIL,
+        external_id=entry.get("external_id"), outcome="flagged", unreadable=True, flagged=True,
+    )
+
+
+def flagged_key(version_tag: str) -> str:
+    """unreadable_map value for a file Google has flagged (tried again once it changes)."""
+    return f"flagged:{version_tag}"
+
+
 def _is_no_text(exc: Exception) -> bool:
     return isinstance(exc, HTTPException) and "No extractable text found" in str(exc.detail)
 
@@ -676,6 +693,10 @@ def set_unreadable_map(connection: SourceConnection, mapping: dict) -> None:
 
 
 def failure_result(entry: dict, exc: Exception) -> FileResult:
+    if isinstance(exc, googledrive_source.GoogleDriveFlaggedFile):
+        # Not something the app or a re-share can fix: Skipped, so the
+        # folder doesn't stay "partial" because of it.
+        return flagged_result(entry)
     if _is_no_text(exc):
         # Not an error with the sync: the file has no text (scanned / image
         # only). Shown as Skipped, so the folder doesn't turn "partial".
@@ -968,6 +989,72 @@ def source_functions(connection: SourceConnection, access_token: Optional[str] =
     raise SourceAccessError(f"Unknown source type '{connection.SourceType}'.")
 
 
+# Held while checking that a folder isn't connected yet and saving the new
+# connection, so two Connect clicks at the same moment can't both get in.
+CONNECT_LOCK = threading.Lock()
+
+
+def folder_key(source_type: str, config: dict) -> Optional[tuple]:
+    """
+    What identifies the cloud folder itself, whatever link was used to
+    connect it: OneDrive / SharePoint drive ID + folder ID (compared in
+    lower case -- Microsoft doesn't always return them in the same case),
+    Google Drive folder ID (case-sensitive).
+    """
+    if source_type == "onedrive":
+        drive_id, item_id = config.get("drive_id"), config.get("item_id")
+        if drive_id and item_id:
+            return ("onedrive", str(drive_id).strip().lower(), str(item_id).strip().lower())
+    elif source_type == "googledrive":
+        folder_id = config.get("folder_id")
+        if folder_id:
+            return ("googledrive", str(folder_id).strip())
+    return None
+
+
+def connections_of_folder(
+    db: Session, source_type: str, config: dict, exclude_id: Optional[int] = None
+) -> list:
+    """Every connection (anyone's) to the same cloud folder, oldest first."""
+    key = folder_key(source_type, config)
+    if key is None:
+        return []
+    found = []
+    rows = (
+        db.query(SourceConnection)
+        .filter(SourceConnection.SourceType == source_type)
+        .order_by(SourceConnection.Id)
+        .all()
+    )
+    for other in rows:
+        if other.Id == exclude_id:
+            continue
+        try:
+            other_config = json.loads(other.ConfigJson)
+        except (ValueError, TypeError):
+            continue
+        if folder_key(other.SourceType, other_config) == key:
+            found.append(other)
+    return found
+
+
+def ensure_folder_not_connected(db: Session, source_type: str, config: dict) -> None:
+    """409 when this cloud folder is already connected (by anyone)."""
+    same = connections_of_folder(db, source_type, config)
+    if not same:
+        return
+    existing = same[0]
+    creator = db.get(User, existing.CreatedBy)
+    by = f" by {creator.DisplayName}" if creator and creator.DisplayName else ""
+    raise HTTPException(
+        status_code=status.HTTP_409_CONFLICT,
+        detail=(
+            f"This folder is already connected as \"{existing.DisplayLabel}\" (added{by}). "
+            "Use Sync Now on it instead of connecting it again."
+        ),
+    )
+
+
 def schedule_hours(connection: SourceConnection) -> int:
     """The connection's automatic-sync interval in hours (0 = off, or not possible)."""
     if not schedule_allowed(connection):
@@ -989,9 +1076,42 @@ def set_schedule_hours(connection: SourceConnection, hours: int) -> None:
     connection.ConfigJson = json.dumps(config)
 
 
+# Sync runs that count as "the folder's first sync has finished": it ran to
+# the end, even if some files failed ('partial'). Cancelled, interrupted
+# (API restart) and failed runs don't count.
+FINISHED_SYNC_STATUSES = ("completed", "partial")
+
+
+def first_sync_done(db: Session, connection: SourceConnection) -> bool:
+    """Whether this folder has had at least one sync that ran to the end."""
+    if connection.LastSyncStatus == "success":
+        return True
+    return (
+        db.query(IngestionJob.Id)
+        .filter(
+            IngestionJob.JobType == "sync",
+            IngestionJob.ConnectionId == connection.Id,
+            IngestionJob.Status.in_(FINISHED_SYNC_STATUSES),
+        )
+        .first()
+        is not None
+    )
+
+
+def waiting_for_first_sync(db: Session, connection: SourceConnection) -> bool:
+    """Automatic sync is on (and possible) but held until the first sync finishes."""
+    return (
+        bool(schedule_hours(connection))
+        and can_run_unattended(connection)
+        and not first_sync_done(db, connection)
+    )
+
+
 def next_sync_at(db: Session, connection: SourceConnection) -> Optional[datetime]:
     """
-    When the next automatic sync is due (UTC), or None when it's off.
+    When the next automatic sync is due (UTC), or None when it's off, paused,
+    or still waiting for the folder's first sync to finish (a big first sync
+    can run longer than the interval; automatic syncs start after it).
     Counted from the later of the last finished sync and the last sync
     started (manual or automatic), so a sync that keeps failing waits a
     full interval before the next try instead of retrying every minute.
@@ -999,6 +1119,8 @@ def next_sync_at(db: Session, connection: SourceConnection) -> Optional[datetime
     hours = schedule_hours(connection)
     if not hours or not can_run_unattended(connection):
         return None  # off, or paused (OneDrive waiting for Reconnect)
+    if not first_sync_done(db, connection):
+        return None  # automatic sync starts only after the first sync has finished
     last_started = (
         db.query(func.max(IngestionJob.CreatedAt))
         .filter(IngestionJob.JobType == "sync", IngestionJob.ConnectionId == connection.Id)

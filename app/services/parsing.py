@@ -9,6 +9,7 @@ when OCR_ENABLED is on -- see app/services/ocr.py.
 """
 
 import io
+import logging
 
 import pandas as pd
 from docx import Document as DocxDocument
@@ -18,6 +19,12 @@ from pypdf import PdfReader
 from app.services import ocr
 
 SUPPORTED_EXTENSIONS = {".pdf", ".docx", ".txt", ".md", ".csv", ".xlsx"}
+
+# pypdf logs a warning for every flaw it repairs while reading a PDF (e.g.
+# "Ignoring wrong pointing object 671 0 (offset 0)" for a damaged cross-
+# reference table). The text is still read, so keep the console for real
+# errors only. A PDF that cannot be read at all still raises an exception.
+logging.getLogger("pypdf").setLevel(logging.ERROR)
 
 
 def extract_text(filename: str, content: bytes) -> str:
